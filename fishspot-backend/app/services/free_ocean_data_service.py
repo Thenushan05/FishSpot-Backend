@@ -56,6 +56,7 @@ Source map:
 from __future__ import annotations
 
 import csv
+import json as _json_mod
 import math
 import os
 import sys
@@ -75,6 +76,27 @@ try:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
+
+
+def _load_backend_env() -> None:
+    """Load Backend/.env once so Copernicus credentials are available at runtime."""
+    env_path = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
+    if not os.path.exists(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as ef:
+            for line in ef:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    except Exception:
+        # Keep service resilient even if .env parsing fails
+        pass
+
+
+_load_backend_env()
 
 # ---------------------------------------------------------------------------
 # ERDDAP server base URLs
@@ -330,7 +352,7 @@ def _erddap_fetch(
     lon_min: float,
     lon_max: float,
     has_alt: bool = False,
-    timeout: int = 8,
+    timeout: int = 5,
     time_of_day: str = "12:00:00",
 ) -> Optional[List[dict]]:
     """
@@ -354,6 +376,12 @@ def _erddap_fetch(
         req = urllib.request.Request(url, headers={"User-Agent": "FishSpot/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             text = resp.read().decode("utf-8", errors="replace")
+    except (TimeoutError, urllib.error.URLError) as e:
+        # Record timeout so subsequent calls skip this server for a few minutes
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (TimeoutError, OSError)) or "timed out" in str(reason).lower():
+            _record_timeout(base, dataset)
+        return None
     except Exception:
         return None
 
@@ -446,6 +474,20 @@ def _nearest_valid(
 # ---------------------------------------------------------------------------
 _ds_blacklist: set = set()  # keys: (base, dataset_id)
 
+# Timeout blacklist: datasets that timed out recently (within 3 min) are skipped.
+# This prevents all scan points hitting the same slow server after the first one times out.
+_timeout_blacklist: Dict[tuple, float] = {}  # (base, dataset_id) -> last_timeout_ts
+_TIMEOUT_BL_TTL = 180  # 3 minutes
+
+
+def _is_timeout_blacklisted(base: str, dataset: str) -> bool:
+    ts = _timeout_blacklist.get((base, dataset))
+    return ts is not None and (time.time() - ts) < _TIMEOUT_BL_TTL
+
+
+def _record_timeout(base: str, dataset: str) -> None:
+    _timeout_blacklist[(base, dataset)] = time.time()
+
 
 # ---------------------------------------------------------------------------
 # Internal: scan datasets with progressive bbox widening
@@ -467,7 +509,7 @@ def _erddap_fetch_tracked(
     base: str, dataset: str, variable: str,
     date_str: str,
     lat_min: float, lat_max: float, lon_min: float, lon_max: float,
-    has_alt: bool = False, time_of_day: str = "12:00:00", timeout: int = 8,
+    has_alt: bool = False, time_of_day: str = "12:00:00", timeout: int = 5,
 ) -> Optional[List[dict]]:
     """
     Wrapper around _erddap_fetch that records 404 datasets in the session
@@ -475,6 +517,8 @@ def _erddap_fetch_tracked(
     """
     bk = (base, dataset)
     if bk in _ds_blacklist:
+        return None
+    if _is_timeout_blacklisted(base, dataset):
         return None
 
     alt = "[(0):(0)]" if has_alt else ""
@@ -494,6 +538,11 @@ def _erddap_fetch_tracked(
     except urllib.error.HTTPError as e:
         if e.code == 404:
             _ds_blacklist.add(bk)  # permanent 404 → blacklist for this session
+        return None
+    except (TimeoutError, urllib.error.URLError) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, (TimeoutError, OSError)) or "timed out" in str(reason).lower():
+            _record_timeout(base, dataset)
         return None
     except Exception:
         return None
@@ -544,7 +593,7 @@ def _try_datasets(
                     lat_min=lat_min, lat_max=lat_max,
                     lon_min=lon_min, lon_max=lon_max, pad=pad):
             rows = _erddap_fetch_tracked(base, ds_id, var, d, lat_min, lat_max,
-                                         lon_min, lon_max, has_alt=has_alt, timeout=8)
+                                         lon_min, lon_max, has_alt=has_alt, timeout=5)
             if rows is None:
                 return None
             val = _mean_valid(rows, var)
@@ -858,7 +907,7 @@ def _fetch_sss(centre_lat: float, centre_lon: float) -> Tuple[Optional[float], s
       6. FALLBACK5 — Copernicus Marine NRT physics model sos (cmems_mod_glo_phy_anfc)
     """
     print("   🌊 [SSS] PRIMARY: NOAA CoastWatch SMAP NRT daily (progressive search)...")
-    val, src = _try_datasets("sss_primary", _SSS_PRIMARY, centre_lat, centre_lon, _SSS_TIERS)
+    val, src = _try_datasets("sss_primary", _SSS_PRIMARY, centre_lat, centre_lon, [(3, 2.0), (5, 4.0)])
     if val is not None:
         print(f"   ✅ [SSS PRIMARY] {val:.3f} PSU  [{src}]")
         return val, f"NOAA CoastWatch SMAP NRT | {src}"
@@ -971,33 +1020,47 @@ def _fetch_sst_erddap(
     pad: float = 0.1,
     max_days: int = 15,
 ) -> Tuple[Optional[float], str]:
-    """ERDDAP griddap SST fetch — goes back max_days and returns first valid mean."""
+    """ERDDAP griddap SST fetch — tries all datasets in parallel per day.
+    Returns the first valid result found, most-recent day first."""
     today = date.today()
     for days_back in range(1, max_days + 1):
         d = (today - timedelta(days=days_back)).isoformat()
+        # Cache check first (avoids any HTTP)
         for ds_id, base, var, has_alt, t_of_day in datasets:
             ck = _ck("sst", ds_id, d, _gk(lat, lon))
             cached = _cget(ck)
             if cached is not None:
-                # Convert any Kelvin values that may have been cached in earlier runs
                 if cached > 200:
                     cached = round(cached - 273.15, 4)
                 return cached, f"{ds_id} (cached {d})"
+        # Skip fully-blacklisted datasets for this day
+        active = [(ds_id, base, var, has_alt, t_of_day) for ds_id, base, var, has_alt, t_of_day in datasets
+                  if (base, ds_id) not in _ds_blacklist and not _is_timeout_blacklisted(base, ds_id)]
+        if not active:
+            continue
+
+        def _sst_worker(ds_id, base, var, has_alt, t_of_day, _d=d):
             rows = _erddap_fetch(
-                base, ds_id, var, d,
+                base, ds_id, var, _d,
                 lat - pad, lat + pad, lon - pad, lon + pad,
-                has_alt=has_alt, time_of_day=t_of_day,
+                has_alt=has_alt, time_of_day=t_of_day, timeout=5,
             )
             if rows is None:
-                continue
-            # Use nearest valid pixel to the exact coordinate (not a spatial mean)
+                return None
             val = _nearest_valid(rows, var, lat, lon)
             if val is not None:
-                # GHRSST products (analysed_sst) are in Kelvin; convert to °C
                 if val > 200:
                     val = round(val - 273.15, 4)
-                _cset(ck, round(val, 4))
-                return val, f"{ds_id} | {d}"
+                _cset(_ck("sst", ds_id, _d, _gk(lat, lon)), round(val, 4))
+                return val, f"{ds_id} | {_d}"
+            return None
+
+        with ThreadPoolExecutor(max_workers=len(active)) as ex:
+            futures = [ex.submit(_sst_worker, *ds) for ds in active]
+            for fut in as_completed(futures):
+                r = fut.result()
+                if r is not None:
+                    return r
     return None, "no data"
 
 
@@ -1014,18 +1077,14 @@ def _fetch_sst(lat: float, lon: float, hint: Optional[float] = None) -> Tuple[Op
       7. FALLBACK6 — Copernicus Marine NRT thetao 0.083°  (cmems_mod_glo_phy_anfc)
       8. LAST RESORT — Open-Meteo hint (if provided by caller)
     """
-    print("   🌡️  [SST] PRIMARY: NOAA CoastWatch BLENDED SST (noaacwBLENDEDsstDaily)...")
-    val, src = _fetch_sst_erddap([_BLENDED_SST], lat, lon, pad=0.1)
+    # PRIMARY+FB1: race BLENDED and MUR in parallel — whichever responds first wins.
+    # This avoids waiting for BLENDED's full timeout before trying MUR.
+    print("   🌡️  [SST] PRIMARY+FB1: BLENDED (CoastWatch) + MUR (JPL) racing in parallel...")
+    val, src = _fetch_sst_erddap([_BLENDED_SST, _MUR_DATASET], lat, lon, pad=0.1, max_days=3)
     if val is not None:
-        full_src = f"NOAA CoastWatch BLENDED SST NRT | {src}"
+        label = "NOAA CoastWatch BLENDED" if "noaacw" in src else "NASA/JPL MUR NRT 0.01°"
+        full_src = f"{label} | {src}"
         print(f"   ✅ [SST PRIMARY] {val:.2f} °C  [{full_src}]")
-        return val, full_src
-
-    print("   ⚠️  [SST FB1] BLENDED failed — NASA/JPL MUR NRT 0.01° (jplMURSST41, PFEG)...")
-    val, src = _fetch_sst_erddap([_MUR_DATASET], lat, lon, pad=0.1)
-    if val is not None:
-        full_src = f"NASA/JPL MUR NRT 0.01° | {src}"
-        print(f"   ✅ [SST FB1] {val:.2f} °C  [{full_src}]")
         return val, full_src
 
     print("   ⚠️  [SST FB2] MUR exhausted — NOAA OISST v2.1 NRT 0.25°...")
@@ -1364,6 +1423,144 @@ def _fetch_ssd(lat: float, lon: float, sss: Optional[float], sst: float) -> Tupl
 
 
 # ---------------------------------------------------------------------------
+# Fast single-shot multi-variable sources
+# ---------------------------------------------------------------------------
+
+# HYCOM GLB 0.08° via APDRC ERDDAP — no credentials, model output (~48 h latency)
+_HYCOM_BASE = "https://apdrc.soest.hawaii.edu/erddap/griddap"
+_HYCOM_DS   = "hawaii_soest_d749_a206_cd7a"
+
+# CoastWatch EddyMeSI Plus Daily — single bbox returns SST+SSS+CHLO+SSH
+_EDDY_MESI_DS = "noaacwEddyMeSIPlusdaily"
+# (var_key: (erddap_var_name, has_alt, time_of_day))
+_EDDY_MESI_VARS: Dict[str, tuple] = {
+    # noaacwEddyMeSIPlusdaily only carries SST and SSH (SLA).
+    # SSS and chlor_a are NOT in this dataset — fetching them causes wasted timeouts.
+    "sst": ("sst", False, "12:00:00"),
+    "ssh": ("sla", False, "12:00:00"),
+}
+
+# Separate short-lived cache for Open-Meteo Marine (stores dicts, not floats)
+_om_marine_cache: Dict[str, dict] = {}
+
+
+def _fetch_openmeteo_marine(lat: float, lon: float) -> Dict[str, Optional[float]]:
+    """
+    Open-Meteo Marine API — free, no API key, fast (~150 ms JSON).
+    Provides hourly forecast SST and sea-level height (SSH proxy).
+    Used as fast-path hint layer; values are forecast, not satellite truth.
+    """
+    ck = f"om_marine|{_gk(lat, lon)}"
+    cached = _om_marine_cache.get(ck)
+    if cached and (time.time() - cached["ts"]) < 3600:
+        return cached["value"]
+    url = (
+        f"https://marine-api.open-meteo.com/v1/marine"
+        f"?latitude={lat:.4f}&longitude={lon:.4f}"
+        f"&hourly=sea_surface_temperature,sea_level"
+        f"&timezone=UTC&forecast_days=1"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "FishSpot/1.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = _json_mod.loads(resp.read().decode())
+        hourly   = data.get("hourly", {})
+        sst_vals = [v for v in hourly.get("sea_surface_temperature", []) if v is not None]
+        ssh_vals = [v for v in hourly.get("sea_level", []) if v is not None]
+        result: Dict[str, Optional[float]] = {
+            "sst": round(float(sum(sst_vals) / len(sst_vals)), 2) if sst_vals else None,
+            "ssh": round(float(sum(ssh_vals) / len(ssh_vals)), 4) if ssh_vals else None,
+        }
+        _om_marine_cache[ck] = {"value": result, "ts": time.time()}
+        return result
+    except Exception:
+        return {"sst": None, "ssh": None}
+
+
+def _fetch_eddymesi_bbox(
+    lats: List[float], lons: List[float]
+) -> Dict[str, List[Optional[float]]]:
+    """
+    Single bbox call to noaacwEddyMeSIPlusdaily (CoastWatch ERDDAP).
+    Attempts SST, SSS, CHLO, SSH for all points in one request per variable.
+    Returns {var_key: [per-point values]} for any variables that returned data.
+    """
+    if not lats:
+        return {}
+    if _is_timeout_blacklisted(_COASTWATCH, _EDDY_MESI_DS):
+        return {}
+    lat_min, lat_max = min(lats) - 0.2, max(lats) + 0.2
+    lon_min, lon_max = min(lons) - 0.2, max(lons) + 0.2
+    today = date.today()
+    result: Dict[str, List[Optional[float]]] = {}
+    for days_back in range(1, 5):
+        d = (today - timedelta(days=days_back)).isoformat()
+        if _is_timeout_blacklisted(_COASTWATCH, _EDDY_MESI_DS):
+            break
+        for var_key, (var_name, has_alt, t_of_day) in _EDDY_MESI_VARS.items():
+            if var_key in result:
+                continue
+            rows = _erddap_fetch(
+                _COASTWATCH, _EDDY_MESI_DS, var_name, d,
+                lat_min, lat_max, lon_min, lon_max,
+                has_alt=has_alt, time_of_day=t_of_day, timeout=5,
+            )
+            if rows:
+                vals = _nearest_val_per_point(rows, lats, lons, var_name)
+                if any(v is not None for v in vals):
+                    result[var_key] = vals
+        if result:  # got at least one var for this day
+            break
+    if result:
+        print(f"   [EddyMeSI] Single-shot hit: {list(result.keys())}")
+    return result
+
+
+def _fetch_hycom_points(
+    lats: List[float], lons: List[float]
+) -> Dict[str, List[Optional[float]]]:
+    """
+    HYCOM GLB 0.08° model via APDRC ERDDAP (no credentials).
+    Returns SST (water_temp) and SSS (salinity) per-point.
+    Typical latency ~48 h per HYCOM documentation.
+    Used as model fallback before climatology.
+    """
+    if not lats:
+        return {}
+    if _is_timeout_blacklisted(_HYCOM_BASE, _HYCOM_DS):
+        return {}
+    lat_min, lat_max = min(lats) - 0.2, max(lats) + 0.2
+    lon_min, lon_max = min(lons) - 0.2, max(lons) + 0.2
+    today = date.today()
+    result: Dict[str, List[Optional[float]]] = {}
+    hycom_vars = [
+        ("sst",  "water_temp", False),
+        ("sss",  "salinity",   False),
+    ]
+    for days_back in range(2, 7):  # HYCOM ~48 h latency
+        d = (today - timedelta(days=days_back)).isoformat()
+        if _is_timeout_blacklisted(_HYCOM_BASE, _HYCOM_DS):
+            break
+        for var_key, var_name, has_alt in hycom_vars:
+            if var_key in result:
+                continue
+            rows = _erddap_fetch(
+                _HYCOM_BASE, _HYCOM_DS, var_name, d,
+                lat_min, lat_max, lon_min, lon_max,
+                has_alt=has_alt, timeout=5,
+            )
+            if rows:
+                vals = _nearest_val_per_point(rows, lats, lons, var_name)
+                if any(v is not None for v in vals):
+                    result[var_key] = vals
+        if result:
+            break
+    if result:
+        print(f"   [HYCOM] Model fallback hit: {list(result.keys())}")
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -1415,29 +1612,55 @@ class FreeOceanDataService:
         Fetch CHLO / SSS / SSD for a list of (lat, lon) points — all per-point.
 
         Strategy:
-          CHLO  — per-point bbox (VIIRS-SNPP primary), falls back through NASA OC, PFEG ERDDAP,
-                  PACE/OCI, NASA OLCI, Copernicus OC L4, Copernicus wide-bbox last-resort.
-          SSS   — per-point bbox (SMAP primary), falls back through SMOS ERDDAP, RSS SMOS,
-                  SMOS wide-tier, Copernicus model last-resort.
-          SSD   — Copernicus MULTIOBS sos +TEOS-10 density; falls back to TEOS-10 from SSS+SST.
-          SST/SSH/Depth — fetched by caller (Open-Meteo + GEBCO), passed in via sst_values.
-
-        CHLO and SSS bbox fetches run concurrently via ThreadPoolExecutor.
+          Fast-path (single-shot, in parallel):
+            1. noaacwEddyMeSIPlusdaily — one CoastWatch bbox call for SST+SSS+CHLO+SSH.
+            2. Open-Meteo Marine API  — free, no-key JSON for SST hint + SSH proxy.
+          If any variable is still missing after the fast path:
+            3. Specialized VIIRS (CHLO) + SMAP/SMOS (SSS) chains.
+          If still missing after specialized chains:
+            4. HYCOM ERDDAP model    — no-credential model output (~48 h lag).
+          Final fallbacks:
+            5. Copernicus            — only if all else fails.
+            6. Climatology           — absolute last resort.
         """
         if not lats:
             return []
 
         n = len(lats)
 
-        # Build per-point SST list (fed in from Open-Meteo results in caller)
+        # Build per-point SST list (fed in from caller; None entries will be filled below)
         if sst_values is None:
-            sst_values = [28.0] * n
-        sst_per_point = [(v if v is not None else 28.0) for v in sst_values]
+            sst_values = [None] * n
+        sst_per_point: List[Optional[float]] = list(sst_values[:n])
         while len(sst_per_point) < n:
-            sst_per_point.append(28.0)
+            sst_per_point.append(None)
 
         centre_lat = (min(lats) + max(lats)) / 2.0
         centre_lon = (min(lons) + max(lons)) / 2.0
+
+        # ── FAST PATH: EddyMeSI (single bbox) + Open-Meteo Marine (in parallel) ──
+        print("\n[FAST PATH] noaacwEddyMeSIPlusdaily + Open-Meteo Marine in parallel...")
+        with ThreadPoolExecutor(max_workers=2) as _fp_ex:
+            _eddymesi_fut = _fp_ex.submit(_fetch_eddymesi_bbox, lats, lons)
+            _om_fut       = _fp_ex.submit(_fetch_openmeteo_marine, centre_lat, centre_lon)
+            _eddymesi  = _eddymesi_fut.result()
+            _om_marine = _om_fut.result()
+
+        # Apply Open-Meteo SST hint where caller didn't supply a value
+        _om_sst = _om_marine.get("sst")
+        _om_ssh = _om_marine.get("ssh")
+        if _om_sst is not None or _om_ssh is not None:
+            print(f"   [Open-Meteo Marine] SST={_om_sst} °C  SSH hint={_om_ssh} m")
+        for _i in range(n):
+            if sst_per_point[_i] is None and _om_sst is not None:
+                sst_per_point[_i] = _om_sst
+
+        # Resolve remaining Nones to default 28 °C
+        sst_per_point = [(v if v is not None else 28.0) for v in sst_per_point]
+
+        # Seed CHLO/SSS from EddyMeSI results (may be empty lists if dataset returned nothing)
+        _em_chlo: List[Optional[float]] = _eddymesi.get("chlo", [None] * n)
+        _em_sss:  List[Optional[float]] = _eddymesi.get("sss",  [None] * n)
 
         # ── CHLO per-point (parallel fetch over bbox covering all points) ──────
         def _fetch_chlo_pp():
@@ -1641,24 +1864,51 @@ class FreeOceanDataService:
             print("   [SSS] All sources failed \u2014 no SSS data available")
             return [None] * n, "No SSS data available (all satellite + Copernicus sources failed)"
 
-        # ── Run CHLO and SSS concurrently ─────────────────────────────────────
-        print("\n[CHLO+SSS] Fetching per-point in parallel...")
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            chlo_fut = ex.submit(_fetch_chlo_pp)
-            sss_fut  = ex.submit(_fetch_sss_pp)
-            chlo_list, chlo_src = chlo_fut.result()
-            sss_list,  sss_src  = sss_fut.result()
+        # Initialise final result lists from EddyMeSI fast path
+        chlo_list: List[Optional[float]] = _em_chlo
+        sss_list:  List[Optional[float]] = _em_sss
+        chlo_src = "noaacwEddyMeSIPlusdaily" if any(v is not None for v in chlo_list) else ""
+        sss_src  = "noaacwEddyMeSIPlusdaily" if any(v is not None for v in sss_list)  else ""
+
+        _chlo_need = not any(v is not None for v in chlo_list)
+        _sss_need  = not any(v is not None for v in sss_list)
+
+        if _chlo_need or _sss_need:
+            _missing = (["CHLO"] if _chlo_need else []) + (["SSS"] if _sss_need else [])
+            print(f"\n[CHLO+SSS] EddyMeSI missing {_missing} — running satellite chains + HYCOM in parallel...")
+            # HYCOM runs concurrently alongside the satellite chains so we don't
+            # wait an extra round-trip if all satellite sources are unavailable today.
+            _max_w = int(_chlo_need) + int(_sss_need) + 1  # +1 for HYCOM
+            with ThreadPoolExecutor(max_workers=_max_w) as ex:
+                _futs: dict = {}
+                if _chlo_need:
+                    _futs["chlo"] = ex.submit(_fetch_chlo_pp)
+                if _sss_need:
+                    _futs["sss"] = ex.submit(_fetch_sss_pp)
+                _futs["hycom"] = ex.submit(_fetch_hycom_points, lats, lons)
+                if "chlo" in _futs:
+                    chlo_list, chlo_src = _futs["chlo"].result()
+                if "sss" in _futs:
+                    sss_list, sss_src = _futs["sss"].result()
+                _hycom_result = _futs["hycom"].result()
+
+            # HYCOM fills only vars that satellite chains could not provide
+            if not any(v is not None for v in sss_list):
+                if _hycom_result.get("sss") and any(v is not None for v in _hycom_result["sss"]):
+                    sss_list = _hycom_result["sss"]
+                    sss_src  = "HYCOM GLB 0.08° model (APDRC ERDDAP)"
+                    print(f"   [SSS] Filled from HYCOM: {[round(v,3) for v in sss_list[:5]]}")
 
         chlo_valid = [v for v in chlo_list if v is not None]
         sss_valid  = [v for v in sss_list  if v is not None]
         if chlo_valid:
-            print(f"   CHLO range: {min(chlo_valid):.4f} – {max(chlo_valid):.4f} mg/m3 ({len(chlo_valid)}/{n} points valid)")
+            print(f"   CHLO range: {min(chlo_valid):.4f} – {max(chlo_valid):.4f} mg/m³ ({len(chlo_valid)}/{n} valid)")
         else:
-            print("   CHLO: no valid data for any point")
+            print("   CHLO: no valid data — will use climatology per-point")
         if sss_valid:
-            print(f"   SSS  range: {min(sss_valid):.3f} – {max(sss_valid):.3f} PSU ({len(sss_valid)}/{n} points valid)")
+            print(f"   SSS  range: {min(sss_valid):.3f} – {max(sss_valid):.3f} PSU ({len(sss_valid)}/{n} valid)")
         else:
-            print("   SSS: no valid data for any point")
+            print("   SSS: no valid data — will use climatology per-point")
 
         # ── SSD per-point using each point's own SSS + SST (TEOS-10, no HTTP) ──
         results = []

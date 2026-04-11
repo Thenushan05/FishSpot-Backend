@@ -4,7 +4,8 @@ from typing import Optional, Dict, Any
 
 class AgentQuery(BaseModel):
     text: str
-    user_id: Optional[int]
+    user_id: Optional[int] = None
+    context: Optional[Dict[str, Any]] = None
 
 
 class AgentResponse(BaseModel):

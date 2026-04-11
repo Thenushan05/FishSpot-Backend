@@ -110,7 +110,7 @@ def _get_monsoon_name(month: int) -> str:
 _HOLIDAYS_CACHE: dict[int, list[dict]] = {}
 
 def _fetch_lk_holidays(year: int) -> list[dict]:
-    """Fetch Sri Lanka public holidays; cached per year. Falls back to hardcoded list."""
+    """Fetch Sri Lanka public holidays; cached per year."""
     if year in _HOLIDAYS_CACHE:
         return _HOLIDAYS_CACHE[year]
     try:
@@ -122,29 +122,9 @@ def _fetch_lk_holidays(year: int) -> list[dict]:
             print(f"📅 Loaded {len(data)} Sri Lanka holidays for {year} from API")
             return data
     except Exception as exc:
-        print(f"⚠️  Holiday API unavailable for {year}: {exc} — using built-in list")
-    # Hardcoded fallback — key Sri Lanka public holidays (fixed + approximate Poya dates)
-    fallback = [
-        {"date": f"{year}-01-14", "localName": "Tamil Thai Pongal Day"},
-        {"date": f"{year}-02-04", "localName": "Independence Day"},
-        {"date": f"{year}-03-13", "localName": "Madin Full Moon Poya"},
-        {"date": f"{year}-04-13", "localName": "Sinhala & Tamil New Year Eve"},
-        {"date": f"{year}-04-14", "localName": "Sinhala & Tamil New Year"},
-        {"date": f"{year}-05-01", "localName": "Labour Day"},
-        {"date": f"{year}-05-12", "localName": "Vesak Full Moon Poya"},
-        {"date": f"{year}-05-13", "localName": "Day Following Vesak"},
-        {"date": f"{year}-06-10", "localName": "Eid al-Adha (approx)"},
-        {"date": f"{year}-07-10", "localName": "Esala Full Moon Poya"},
-        {"date": f"{year}-08-08", "localName": "Nikini Full Moon Poya"},
-        {"date": f"{year}-09-07", "localName": "Binara Full Moon Poya"},
-        {"date": f"{year}-10-06", "localName": "Vap Full Moon Poya"},
-        {"date": f"{year}-10-20", "localName": "Deepavali"},
-        {"date": f"{year}-11-05", "localName": "Il Full Moon Poya"},
-        {"date": f"{year}-12-04", "localName": "Unduvap Full Moon Poya"},
-        {"date": f"{year}-12-25", "localName": "Christmas Day"},
-    ]
-    _HOLIDAYS_CACHE[year] = fallback
-    return fallback
+        print(f"⚠️  Holiday API unavailable for {year}: {exc}")
+    _HOLIDAYS_CACHE[year] = []
+    return []
 
 
 def _festival_boost_for_date(target_date: date) -> Tuple[float, Optional[str], int]:
@@ -243,18 +223,15 @@ def _predict_price(
 ) -> float:
     """Return predicted LKR/kg price for a species/month using the ML model."""
     if _MODEL is None:
-        fb = _fallback_price(species, month)
-        print(f"[MARKET MODEL] ⚠️  Model not loaded — using fallback  {species} month={month}  -> LKR {fb:.1f}/kg")
-        return fb
+        raise HTTPException(status_code=503, detail="Market model unavailable")
     vec = _build_feature_vector(species, month, catch_vol, export_demand,
                                 local_demand, weather_factor, festival_boost)
     try:
         pred = float(_MODEL.predict(vec.reshape(1, -1))[0])
     except Exception as e:
         print(f"⚠️ market model predict failed: {e}")
-        return _fallback_price(species, month)
+        raise HTTPException(status_code=503, detail="Market model prediction failed") from e
     result = round(pred, 1)
-    print(f"[MARKET MODEL] ✅ {species}  month={month}  market_pressure={vec[12]:.1f}  festival_boost={festival_boost:.1f}  -> LKR {result:.1f}/kg")
     return result
 
 
@@ -275,14 +252,6 @@ def _predict_for_date(
     return _predict_price(species, target_date.month,
                           catch_vol, export_demand, local_demand,
                           weather_factor, festival_boost=boost)
-
-
-def _fallback_price(species: str, month: int) -> float:
-    """Deterministic heuristic price used only when model file is unavailable."""
-    prof = _SPECIES_PROFILE.get(species.upper(), _SPECIES_PROFILE["YFT"])
-    base = prof["base_lkr"]
-    monthly_delta = prof["monthly"][month - 1]
-    return round(base + monthly_delta * 5, 1)
 
 
 def _trend_label(pct: float) -> str:
@@ -336,7 +305,7 @@ class MarketPredictRequest(BaseModel):
 
 @router.get("/species")
 def list_species():
-    """Return all supported species codes with names and base prices."""
+    """Return all supported species codes with current model-predicted prices."""
     species_meta = {
         "YFT": "Yellowfin Tuna",    "BET": "Bigeye Tuna",
         "SKJ": "Skipjack Tuna",     "COM": "Seer Fish (King Mackerel)",
@@ -357,7 +326,6 @@ def list_species():
             {
                 "code":          code,
                 "name":          name,
-                "base_lkr":      _SPECIES_PROFILE.get(code, _SPECIES_PROFILE["YFT"])["base_lkr"],
                 "current_price": round(_predict_for_date(code, today), 1),
             }
             for code, name in species_meta.items()
@@ -372,7 +340,6 @@ def predict_price(req: MarketPredictRequest):
     month  = target_date.month
     year   = target_date.year
     species = req.species.upper()
-    print(f"\n[MARKET API] 📈 /predict  species={species}  date={target_date}  model={'ensemble_voting_balanced' if _MODEL else 'FALLBACK'}")
 
     if species not in _SPECIES_PROFILE:
         raise HTTPException(status_code=400, detail=f"Unknown species code '{species}'")
@@ -436,7 +403,6 @@ def predict_price(req: MarketPredictRequest):
     conf_raw = _model_spread_confidence([pt["price"] for pt in forecast_7d])
 
     fest_str = f"  festival='{fest_name}' (in {fest_days}d, boost={fest_boost:.1f})" if fest_name else ""
-    print(f"[MARKET API] ✅ {species} today={today_price:.1f} prev={prev_price:.1f} ({pct_change:+.1f}%) wow={wow_pct:+.1f}% trend={trend} conf={conf_raw:.2f}{fest_str}")
 
     return {
         "species":      species,

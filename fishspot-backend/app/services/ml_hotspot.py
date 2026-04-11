@@ -101,6 +101,21 @@ def _build_spawn_row(cell: Dict) -> Dict:
     }
 
 
+def _source_bucket(source: str) -> str:
+    s = (source or "").lower()
+    if not s:
+        return "unknown"
+    if "default" in s or "fallback" in s or "no data" in s or "hardcoded" in s:
+        return "fallback"
+    if "climatology" in s:
+        return "climatology"
+    if "cached" in s:
+        return "api_cached"
+    if any(k in s for k in ("coastwatch", "jpl", "mur", "oisst", "avhrr", "coraltemp", "copernicus", "cmems", "erddap", "oceanwatch", "duacs", "smap", "smos", "viirs", "modis", "ob.daac")):
+        return "api_live"
+    return "unknown"
+
+
 def predict_cells(cells: List[Dict]) -> List[Dict]:
     """
     cells: list of dicts; must contain all keys in FEATURE_COLS.
@@ -111,9 +126,22 @@ def predict_cells(cells: List[Dict]) -> List[Dict]:
     if not cells:
         return []
 
+    print(f"[HOTSPOT MODEL] Using model file: {MODEL_PATH.name}")
+
     # ── Hotspot model ─────────────────────────────────────────────────────────
     X = pd.DataFrame([{col: cell[col] for col in FEATURE_COLS} for cell in cells])
     probs = _model.predict_proba(X)[:, 1]
+    core_count = sum(1 for p in probs if float(p) >= T_CORE)
+    cand_count = sum(1 for p in probs if T_CAND <= float(p) < T_CORE)
+    print(
+        f"[HOTSPOT MODEL] Ran on {len(cells)} cells  ->  "
+        f"core={core_count}, candidate={cand_count}, no_hotspot={len(cells) - core_count - cand_count}"
+    )
+    for i, hp in enumerate(probs):
+        lat_v = cells[i].get("LAT", cells[i].get("lat", "?"))
+        lon_v = cells[i].get("LON", cells[i].get("lon", "?"))
+        level = _classify_level(float(hp))
+        print(f"           cell[{i}] ({lat_v}, {lon_v})  hotspot_prob={float(hp):.4f}  -> {level}")
 
     # ── Spawn model ───────────────────────────────────────────────────────────
     spawn_probs: List[float | None] = [None] * len(cells)
@@ -125,11 +153,19 @@ def predict_cells(cells: List[Dict]) -> List[Dict]:
                 spawn_probs = [float(p) for p in _spawn_model.predict_proba(X_spawn)[:, 1]]
             spawn_count = sum(1 for p in spawn_probs if p is not None and p >= 0.65)
             print(f"[SPAWN MODEL] Ran on {len(cells)} cells  ->  {spawn_count}/{len(cells)} are spawn zones (prob >= 0.65)")
-            for i, sp in enumerate(spawn_probs):
+            for i, (hp, sp) in enumerate(zip(probs, spawn_probs)):
                 lat_v = cells[i].get("LAT", cells[i].get("lat", "?"))
                 lon_v = cells[i].get("LON", cells[i].get("lon", "?"))
                 flag  = "SPAWN" if sp >= 0.65 else "no spawn"
-                print(f"           cell[{i}] ({lat_v}, {lon_v})  spawn_prob={sp:.4f}  -> {flag}")
+                sst_b = _source_bucket(str(cells[i].get("sst_source", "")))
+                ssh_b = _source_bucket(str(cells[i].get("ssh_source", "")))
+                chlo_b = _source_bucket(str(cells[i].get("chlo_source", "")))
+                sss_b = _source_bucket(str(cells[i].get("sss_source", "")))
+                print(
+                    f"           cell[{i}] ({lat_v}, {lon_v})  "
+                    f"hotspot_prob={float(hp):.4f}  spawn_prob={sp:.4f}  -> {flag}  "
+                    f"[SST:{sst_b} SSH:{ssh_b} CHLO:{chlo_b} SSS:{sss_b}]"
+                )
         except Exception as e:
             print(f"[SPAWN MODEL] WARNING: Spawn prediction failed: {e}")
     else:
@@ -142,6 +178,7 @@ def predict_cells(cells: List[Dict]) -> List[Dict]:
             **cell,
             "score":            p_float,
             "p_hotspot":        p_float,
+            "hotspot_confidence": p_float,
             "hotspot_level":    _classify_level(p_float),
             "spawn_probability": sp,
             "spawning":         (sp is not None and sp >= 0.65),

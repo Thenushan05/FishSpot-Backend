@@ -13,6 +13,25 @@ from app.services import ml_hotspot
 from app.services.monsoon_classifier import classify_monsoon
 
 
+def _source_bucket(source: str) -> str:
+    s = (source or "").lower()
+    if not s:
+        return "unknown"
+    if "default" in s or "fallback" in s or "no data" in s or "hardcoded" in s:
+        return "fallback"
+    if "climatology" in s:
+        return "climatology"
+    if "cached" in s:
+        return "api_cached"
+    if any(k in s for k in ("coastwatch", "jpl", "mur", "oisst", "avhrr", "coraltemp", "copernicus", "cmems", "erddap", "oceanwatch", "duacs", "smap", "smos", "viirs", "modis", "ob.daac")):
+        return "api_live"
+    return "unknown"
+
+
+def _in_range(v: Optional[float], lo: float, hi: float) -> bool:
+    return v is not None and lo <= float(v) <= hi
+
+
 class EnhancedHotspotService:
     """
     Hotspot service that fetches real oceanographic data from Copernicus
@@ -168,6 +187,69 @@ class EnhancedHotspotService:
         now = datetime.now()
         year = now.year
         month = now.month
+
+        # Data provenance + plausibility check (quick QA)
+        ocean_rows = []
+        for i in range(len(lats)):
+            oc = ocean_data_list[i] if i < len(ocean_data_list) else {}
+            fr = free_ocean_results[i] if i < len(free_ocean_results) else {}
+            ocean_rows.append({
+                "sst": oc.get("sst"),
+                "ssh": oc.get("ssh"),
+                "chlo": fr.get("chlo"),
+                "sss": fr.get("sss"),
+                "sst_source": str(oc.get("sst_source", "")),
+                "ssh_source": str(oc.get("ssh_source", "")),
+                "chlo_source": str(fr.get("chlo_source", "")),
+                "sss_source": str(fr.get("sss_source", "")),
+            })
+
+        def _count_bucket(key_src: str, bucket: str) -> int:
+            return sum(1 for r in ocean_rows if _source_bucket(r.get(key_src, "")) == bucket)
+
+        sst_ok = sum(1 for r in ocean_rows if _in_range(r.get("sst"), -2.0, 40.0))
+        ssh_ok = sum(1 for r in ocean_rows if _in_range(r.get("ssh"), -3.0, 3.0))
+        chlo_ok = sum(1 for r in ocean_rows if _in_range(r.get("chlo"), 0.0, 100.0))
+        sss_ok = sum(1 for r in ocean_rows if _in_range(r.get("sss"), 0.0, 45.0))
+        total = len(ocean_rows)
+
+        print("🔎 Ocean data verification (API vs fallback + range QA):")
+        print(
+            "   SST  source: "
+            f"live={_count_bucket('sst_source', 'api_live')}, "
+            f"cached={_count_bucket('sst_source', 'api_cached')}, "
+            f"fallback={_count_bucket('sst_source', 'fallback')}, "
+            f"climatology={_count_bucket('sst_source', 'climatology')}, "
+            f"unknown={_count_bucket('sst_source', 'unknown')}"
+        )
+        print(
+            "   SSH  source: "
+            f"live={_count_bucket('ssh_source', 'api_live')}, "
+            f"cached={_count_bucket('ssh_source', 'api_cached')}, "
+            f"fallback={_count_bucket('ssh_source', 'fallback')}, "
+            f"climatology={_count_bucket('ssh_source', 'climatology')}, "
+            f"unknown={_count_bucket('ssh_source', 'unknown')}"
+        )
+        print(
+            "   CHLO source: "
+            f"live={_count_bucket('chlo_source', 'api_live')}, "
+            f"cached={_count_bucket('chlo_source', 'api_cached')}, "
+            f"fallback={_count_bucket('chlo_source', 'fallback')}, "
+            f"climatology={_count_bucket('chlo_source', 'climatology')}, "
+            f"unknown={_count_bucket('chlo_source', 'unknown')}"
+        )
+        print(
+            "   SSS  source: "
+            f"live={_count_bucket('sss_source', 'api_live')}, "
+            f"cached={_count_bucket('sss_source', 'api_cached')}, "
+            f"fallback={_count_bucket('sss_source', 'fallback')}, "
+            f"climatology={_count_bucket('sss_source', 'climatology')}, "
+            f"unknown={_count_bucket('sss_source', 'unknown')}"
+        )
+        print(
+            f"   Range QA: SST {sst_ok}/{total}, SSH {ssh_ok}/{total}, "
+            f"CHLO {chlo_ok}/{total}, SSS {sss_ok}/{total} within expected ocean bounds"
+        )
         
         # Enrich each cell with oceanographic data
         enriched_cells = []
@@ -187,18 +269,29 @@ class EnhancedHotspotService:
             chlo_rt = free_pt.get('chlo')
             if chlo_rt is None:
                 chlo_rt = 0.15
+                if not free_pt.get('chlo_source'):
+                    free_pt['chlo_source'] = 'hardcoded_default_chlo_0.15'
             sss_rt = free_pt.get('sss')
             if sss_rt is None:
                 sss_rt = 34.5
+                if not free_pt.get('sss_source'):
+                    free_pt['sss_source'] = 'hardcoded_default_sss_34.5'
             ssd_rt = free_pt.get('ssd')
             if ssd_rt is None:
                 ssd_rt = 1025.0
+                if not free_pt.get('ssd_source'):
+                    free_pt['ssd_source'] = 'hardcoded_default_ssd_1025.0'
             
             # Get depth
             depth_point = depth_results[idx] if idx < len(depth_results) else {'value': None}
             depth = depth_point.get('value', -100.0)
             if depth is None:
                 depth = -100.0  # Default depth for pelagic fish
+
+            if sst is None:
+                sst_src = 'hardcoded_default_sst_28.0'
+            if ssh is None:
+                ssh_src_pt = 'hardcoded_default_ssh_0.5'
             
             # Classify monsoon pattern for this location and month
             monsoon_features = classify_monsoon(lat, lon, month)
@@ -282,6 +375,12 @@ class EnhancedHotspotService:
                 'DEPTH': depth,
                 'LAT':   lat,
                 'LON':   lon,
+                # Source tags propagated so model logs can prove provenance
+                'sst_source': sst_src,
+                'ssh_source': ssh_src_pt,
+                'chlo_source': free_pt.get('chlo_source', 'unknown'),
+                'sss_source': free_pt.get('sss_source', 'unknown'),
+                'ssd_source': free_pt.get('ssd_source', 'unknown'),
             }
             
             enriched_cells.append(enriched_cell)
@@ -298,13 +397,36 @@ class EnhancedHotspotService:
         for i, pred in enumerate(predictions):
             free_pt_i = free_ocean_results[i] if i < len(free_ocean_results) else (free_ocean_results[0] if free_ocean_results else {})
             ocean_pt_i = ocean_data_list[i] if i < len(ocean_data_list) else (ocean_data_list[0] if ocean_data_list else {})
+            sst_src = ocean_pt_i.get('sst_source', 'unknown') if ocean_pt_i.get('sst') is not None else 'hardcoded_default_sst_28.0'
+            ssh_src = ocean_pt_i.get('ssh_source', 'unknown') if ocean_pt_i.get('ssh') is not None else 'hardcoded_default_ssh_0.5'
+            chlo_src = free_pt_i.get('chlo_source', 'unknown')
+            sss_src = free_pt_i.get('sss_source', 'unknown')
+            ssd_src = free_pt_i.get('ssd_source', 'unknown')
+
+            source_map = {
+                'sst_source': sst_src,
+                'ssh_source': ssh_src,
+                'chlo_source': chlo_src,
+                'sss_source': sss_src,
+                'ssd_source': ssd_src,
+            }
+            hardcoded_fields = [k for k, v in source_map.items() if _source_bucket(v) in ('fallback', 'climatology', 'unknown')]
+            all_real = len(hardcoded_fields) == 0
+
             pred['data_source'] = 'nrt_satellite+copernicus'
             pred['data_date']   = now.strftime("%Y-%m-%d")
-            pred['chlo_source'] = free_pt_i.get('chlo_source', 'unknown')
-            pred['sss_source']  = free_pt_i.get('sss_source',  'unknown')
-            pred['ssd_source']  = free_pt_i.get('ssd_source',  'unknown')
-            pred['sst_source']  = ocean_pt_i.get('sst_source', 'unknown')
-            pred['ssh_source']  = ocean_pt_i.get('ssh_source', 'unknown')
+            pred['chlo_source'] = chlo_src
+            pred['sss_source']  = sss_src
+            pred['ssd_source']  = ssd_src
+            pred['sst_source']  = sst_src
+            pred['ssh_source']  = ssh_src
+            pred['all_real_ocean_data'] = all_real
+            pred['non_real_fields'] = hardcoded_fields
+
+        verified = sum(1 for p in predictions if p.get('all_real_ocean_data'))
+        print(f"🔐 Real-ocean verification: {verified}/{len(predictions)} cells are fully real (no hardcoded/climatology/fallback fields)")
+        if verified != len(predictions):
+            print("⚠️ Some cells still include non-real fields. Check non_real_fields in response for exact variables.")
         
         return predictions
     

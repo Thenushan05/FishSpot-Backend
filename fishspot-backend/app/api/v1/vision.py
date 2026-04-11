@@ -96,10 +96,15 @@ def _get_session() -> "ort.InferenceSession":
             raise RuntimeError("onnxruntime is not installed. Run: pip install onnxruntime")
         if not _MODEL_PATH.exists():
             raise RuntimeError(f"Model not found at {_MODEL_PATH}")
+        print(f"[Vision] Loading ONNX model from: {_MODEL_PATH}")
         _session = ort.InferenceSession(
             str(_MODEL_PATH),
             providers=["CPUExecutionProvider"],
         )
+        providers = _session.get_providers()
+        print(f"[Vision] Model loaded successfully. Providers={providers}")
+    else:
+        print("[Vision] Reusing cached ONNX session")
     return _session
 
 # ── Image preprocessing ────────────────────────────────────────────────────────
@@ -279,10 +284,13 @@ async def identify_fish(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Empty file uploaded.")
 
     t0 = time.perf_counter()
+    print("[Vision] --------------------------------------------------")
+    print(f"[Vision] /identify request: filename={file.filename}, content_type={file.content_type}, bytes={len(image_bytes)}")
 
     try:
         session = _get_session()
         tensor, orig_w, orig_h = _preprocess(image_bytes)
+        print(f"[Vision] Inference start: image={orig_w}x{orig_h}, tensor_shape={tuple(tensor.shape)}")
 
         input_name = session.get_inputs()[0].name
         raw_output = session.run(None, {input_name: tensor})[0]  # [1, 32, 8400]
@@ -295,6 +303,12 @@ async def identify_fish(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Inference error: {exc}")
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    primary = detections[0] if detections else None
+    primary_label = primary["class_name"] if primary else "none"
+    primary_conf = primary["confidence_pct"] if primary else 0.0
+    print(
+        f"[Vision] Inference done: elapsed_ms={elapsed_ms}, detections={len(detections)}, primary={primary_label}, conf={primary_conf}%"
+    )
 
     # human_in_frame: check raw output before non-fish zeroing
     # (detections list never contains Human — it was zeroed out at score level)
@@ -305,8 +319,6 @@ async def identify_fish(file: UploadFile = File(...)):
         human_in_frame = bool(human_conf >= 0.25)
     except Exception:
         pass
-
-    primary = detections[0] if detections else None
 
     return {
         "model":            "best.onnx (YOLOv8)",

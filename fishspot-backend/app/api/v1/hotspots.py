@@ -1,5 +1,6 @@
 from typing import List, Optional
-from fastapi import APIRouter, Query, HTTPException
+from fastapi import APIRouter, Query, HTTPException, BackgroundTasks
+import uuid
 from datetime import datetime
 import numpy as np
 import math
@@ -9,6 +10,7 @@ from app.schemas.hotspot import GridCell, BatchPrediction, RegionPredictRequest,
 from app.services.hotspot_service import HotspotService
 from app.services.enhanced_hotspot_service import EnhancedHotspotService
 
+_predict_jobs = {}
 
 class PredictFromPointRequest(BaseModel):
     lat: float
@@ -188,6 +190,9 @@ async def predict_region(request: RegionPredictRequest):
 
 @router.post("/predict-from-point")
 async def predict_from_point(request: PredictFromPointRequest):
+    return sync_predict_from_point(request)
+
+def sync_predict_from_point(request: PredictFromPointRequest):
     """
     1. Generate n_points * 5 candidate lat/lon within radius_km (front/left/right 270° arc).
     2. Filter candidates to ocean-only using GEBCO depth (elevation < 0; None = ocean).
@@ -222,6 +227,22 @@ async def predict_from_point(request: PredictFromPointRequest):
             print(f"⚠️ GEBCO filter error: {e} — treating all as ocean")
             return cand_list
 
+    # ── Step 0: Validate the starting point itself against GEBCO ─────────────
+    try:
+        center_checks = _depth_svc.get_depths([request.lat], [request.lon])
+        center_elev = center_checks[0].get("value") if center_checks else None
+        if center_elev is not None and center_elev >= 0:
+            print(f"🚫 Starting point ({request.lat:.4f},{request.lon:.4f}) is on land (elev={center_elev:.1f}m)")
+            raise HTTPException(
+                status_code=422,
+                detail=f"Starting point is on land (elevation {center_elev:.0f} m above sea level). "
+                       f"Please choose an ocean location."
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"⚠️ Center-point GEBCO check failed: {e} — continuing")
+
     # ── Step 1: Generate 5× candidates ───────────────────────────────────────
     land_filtered = 0
     candidates = _generate_sample_points(
@@ -235,6 +256,7 @@ async def predict_from_point(request: PredictFromPointRequest):
     print(f"🌊 {len(ocean_cells)} ocean / {land_filtered} land-excluded from {len(candidates)} candidates")
 
     # ── Step 2b: Auto-retry at 2× radius if not enough ocean points ──────────
+    MIN_OCEAN_POINTS = 3  # minimum usable ocean points — below this the scan is meaningless
     if len(ocean_cells) < request.n_points:
         wider_radius = request.radius_km * 2.0
         print(f"⚡ Only {len(ocean_cells)}/{request.n_points} ocean points found — retrying at {wider_radius:.1f} km radius...")
@@ -255,7 +277,17 @@ async def predict_from_point(request: PredictFromPointRequest):
     # Limit to requested n_points
     cells = ocean_cells[: request.n_points]
     if not cells:
-        raise HTTPException(status_code=422, detail="No valid ocean points found within radius. Try a larger radius or a different starting location.")
+        raise HTTPException(
+            status_code=422,
+            detail="No valid ocean points found within radius. The selected location appears to be on land or in a coastal area with no open water nearby. Move the map offshore and scan again."
+        )
+    if len(cells) < min(MIN_OCEAN_POINTS, request.n_points):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only {len(cells)} ocean point(s) found near the selected location — too few to produce a meaningful prediction. "
+                   f"The area appears to be predominantly land (e.g. a lagoon, river mouth, or coastal inlet). "
+                   f"Move the scan centre further offshore and try again."
+        )
 
     print(f"✅ Sending {len(cells)} ocean-confirmed points to model")
 
@@ -328,3 +360,34 @@ async def predict_from_point(request: PredictFromPointRequest):
             "mean_spacing_km": mean_spacing_km,
         },
     }
+
+def _run_predict_job(job_id: str, request: PredictFromPointRequest):
+    try:
+        _predict_jobs[job_id]["status"] = "running"
+        result = sync_predict_from_point(request)
+        _predict_jobs[job_id]["status"] = "completed"
+        _predict_jobs[job_id]["result"] = result
+    except HTTPException as e:
+        _predict_jobs[job_id]["status"] = "failed"
+        _predict_jobs[job_id]["detail"] = e.detail
+        _predict_jobs[job_id]["status_code"] = e.status_code
+    except Exception as e:
+        _predict_jobs[job_id]["status"] = "failed"
+        _predict_jobs[job_id]["detail"] = str(e)
+        _predict_jobs[job_id]["status_code"] = 500
+
+@router.post("/predict-from-point-job")
+def start_predict_job(request: PredictFromPointRequest, bg_tasks: BackgroundTasks):
+    job_id = str(uuid.uuid4())
+    _predict_jobs[job_id] = {"status": "pending"}
+    bg_tasks.add_task(_run_predict_job, job_id, request)
+    return {"job_id": job_id}
+
+@router.get("/predict-job/{job_id}")
+async def get_predict_job(job_id: str):
+    job = _predict_jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job["status"] == "failed":
+        raise HTTPException(status_code=job.get("status_code", 500), detail=job.get("detail"))
+    return job

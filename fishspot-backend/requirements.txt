@@ -11,5 +11,6 @@ scikit-learn>=1.2.0
 xgboost>=1.7.6
 pandas>=2.0.0
 requests>=2.31.0
+openai>=1.40.0
 motor>=3.7.0
 

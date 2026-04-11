@@ -1,4 +1,4 @@
-from typing import List, Optional, Dict
+from typing import Any, List, Optional, Dict
 from fastapi import APIRouter, HTTPException, Depends
 from datetime import datetime
 from bson import ObjectId
@@ -14,7 +14,7 @@ from app.db.mongo import get_db_async
 router = APIRouter()
 
 
-@router.get("/vessels", response_model=VesselListResponse)
+@router.get("/vessels")
 async def get_vessels(current_user: dict = Depends(get_current_user)):
     """
     Get all vessels for the current user.
@@ -36,7 +36,7 @@ async def get_vessels(current_user: dict = Depends(get_current_user)):
     return {"vessels": vessels}
 
 
-@router.get("/vessels/{vessel_id}", response_model=Vessel)
+@router.get("/vessels/{vessel_id}")
 async def get_vessel(vessel_id: str, current_user: dict = Depends(get_current_user)):
     """
     Get a specific vessel by ID.
@@ -62,19 +62,21 @@ async def get_vessel(vessel_id: str, current_user: dict = Depends(get_current_us
 
 
 @router.post("/vessels")
-async def create_vessel(vessel: Vessel, current_user: dict = Depends(get_current_user)):
+async def create_vessel(vessel: Dict[str, Any], current_user: dict = Depends(get_current_user)):
     """
-    Create a new vessel.
+    Create a new vessel. Accepts any vessel shape — both the simple creation
+    form (AddVesselDialog) and the full structured form (UnifiedMaintenance).
     """
     db = await get_db_async()
     user_id = current_user["user_id"]
-    
-    vessel_dict = vessel.dict()
+
+    vessel_dict = dict(vessel)
     vessel_dict["userId"] = user_id
     vessel_dict.pop("id", None)  # Remove id if present
-    
+    vessel_dict.setdefault("createdAt", datetime.utcnow().isoformat())
+
     result = await db.vessels.insert_one(vessel_dict)
-    
+
     return {
         "id": str(result.inserted_id),
         "message": "Vessel created successfully"
@@ -84,7 +86,7 @@ async def create_vessel(vessel: Vessel, current_user: dict = Depends(get_current
 @router.put("/vessels/{vessel_id}")
 async def update_vessel(
     vessel_id: str,
-    vessel: Vessel,
+    vessel: Dict[str, Any],
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -94,7 +96,7 @@ async def update_vessel(
     user_id = current_user["user_id"]
     
     try:
-        vessel_dict = vessel.dict()
+        vessel_dict = dict(vessel)
         vessel_dict.pop("id", None)
         
         result = await db.vessels.update_one(
