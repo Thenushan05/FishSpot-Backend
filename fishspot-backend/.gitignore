@@ -59,10 +59,10 @@ data/
 *.hdf5
 
 # Models and binary artifacts
-models/
-!models/.gitkeep
-*.joblib
-*.pkl
+# models/
+# !models/.gitkeep
+# *.joblib
+# *.pkl
 
 # Databases
 *.sqlite3
