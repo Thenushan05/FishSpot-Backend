@@ -13,4 +13,6 @@ pandas>=2.0.0
 requests>=2.31.0
 openai>=1.40.0
 motor>=3.7.0
-
+xarray
+netCDF4
+h5netcdf
