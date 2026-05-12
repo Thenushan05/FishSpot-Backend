@@ -20,7 +20,7 @@ from app.db.session import engine
 
 def create_app() -> FastAPI:
     """Create FastAPI app and mount routers."""
-    app = FastAPI(title="FishSpot Backend")
+    app = FastAPI(title="FishSpot Backend", redirect_slashes=False)
 
     # Custom exception handler to return errors as "error" instead of "detail"
     @app.exception_handler(HTTPException)
