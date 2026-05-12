@@ -82,6 +82,8 @@ def create_app() -> FastAPI:
         "http://127.0.0.1:8000",
         "http://localhost:4173",
         "http://127.0.0.1:4173",
+        "https://fin-finder-grid.vercel.app",
+        "https://thenushan05s-projects.vercel.app",
     ]
     allow_origin_regex = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 
