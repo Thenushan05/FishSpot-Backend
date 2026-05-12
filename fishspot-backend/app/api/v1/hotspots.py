@@ -195,7 +195,7 @@ async def predict_from_point(request: PredictFromPointRequest):
 def sync_predict_from_point(request: PredictFromPointRequest):
     """
     1. Generate n_points * 5 candidate lat/lon within radius_km (front/left/right 270° arc).
-    2. Filter candidates to ocean-only using GEBCO depth (elevation < 0; None = ocean).
+    2. Filter candidates to ocean-only using GEBCO depth (depth > 0; None = ocean).
     3. Auto-retry at 2× radius if fewer than n_points ocean points survive filtering.
     4. Fetch real oceanographic data (SST, SSH, CHLO, SSS, SSD, Depth) via EnhancedHotspotService.
     5. Run ML hotspot model, return per-point predictions with confidence scores.
@@ -205,7 +205,7 @@ def sync_predict_from_point(request: PredictFromPointRequest):
     _MULTIPLIER = 5  # generate 5× candidates so plenty survive GEBCO filtering
 
     def _filter_ocean(cand_list):
-        """Run GEBCO filter; treat None elevation as ocean (open water, lookup miss)."""
+        """Run GEBCO filter; treat None depth as ocean (open water, lookup miss)."""
         nonlocal land_filtered
         try:
             clats = [c["lat"] for c in cand_list]
@@ -213,15 +213,34 @@ def sync_predict_from_point(request: PredictFromPointRequest):
             dchecks = _depth_svc.get_depths(clats, clons)
             ok = []
             for cell, dc in zip(cand_list, dchecks):
-                elev = dc.get("value")
-                if elev is not None and elev >= 0:
-                    # Confirmed land / above sea level — exclude
-                    land_filtered += 1
-                    print(f"   🏝️  Land ({cell['lat']:.4f},{cell['lon']:.4f}) elev={elev:.1f}m")
-                else:
-                    # None (lookup miss) or negative (ocean depth) — keep
-                    cell["_gebco_depth_m"] = round(abs(elev), 1) if elev is not None else None
+                depth_m = dc.get("value")
+                if depth_m is None:
+                    # Lookup miss — keep (treat as ocean)
+                    cell["_gebco_depth_m"] = None
                     ok.append(cell)
+                    continue
+                try:
+                    depth_m = float(depth_m)
+                except Exception:
+                    cell["_gebco_depth_m"] = None
+                    ok.append(cell)
+                    continue
+                if depth_m == 0:
+                    # Confirmed land / coastline — exclude
+                    land_filtered += 1
+                    elev = dc.get("elevation")
+                    if elev is not None:
+                        try:
+                            elev = float(elev)
+                            print(f"   🏝️  Land ({cell['lat']:.4f},{cell['lon']:.4f}) elev={elev:.1f}m")
+                        except Exception:
+                            print(f"   🏝️  Land ({cell['lat']:.4f},{cell['lon']:.4f})")
+                    else:
+                        print(f"   🏝️  Land ({cell['lat']:.4f},{cell['lon']:.4f})")
+                    continue
+                # depth > 0 → ocean; depth < 0 (elevation underwater) → ocean
+                cell["_gebco_depth_m"] = round(abs(depth_m), 1)
+                ok.append(cell)
             return ok
         except Exception as e:
             print(f"⚠️ GEBCO filter error: {e} — treating all as ocean")
@@ -230,13 +249,31 @@ def sync_predict_from_point(request: PredictFromPointRequest):
     # ── Step 0: Validate the starting point itself against GEBCO ─────────────
     try:
         center_checks = _depth_svc.get_depths([request.lat], [request.lon])
-        center_elev = center_checks[0].get("value") if center_checks else None
-        if center_elev is not None and center_elev >= 0:
-            print(f"🚫 Starting point ({request.lat:.4f},{request.lon:.4f}) is on land (elev={center_elev:.1f}m)")
+        center_depth = center_checks[0].get("value") if center_checks else None
+        if center_depth is not None:
+            try:
+                center_depth = float(center_depth)
+            except Exception:
+                center_depth = None
+        if center_depth == 0:
+            elev_raw = center_checks[0].get("elevation") if center_checks else None
+            elev_val = None
+            if elev_raw is not None:
+                try:
+                    elev_val = float(elev_raw)
+                except Exception:
+                    elev_val = None
+            if elev_val is not None:
+                print(f"🚫 Starting point ({request.lat:.4f},{request.lon:.4f}) is on land (elev={elev_val:.1f}m)")
+            else:
+                print(f"🚫 Starting point ({request.lat:.4f},{request.lon:.4f}) is on land")
             raise HTTPException(
                 status_code=422,
-                detail=f"Starting point is on land (elevation {center_elev:.0f} m above sea level). "
-                       f"Please choose an ocean location."
+                detail=(
+                    f"Starting point is on land"
+                    + (f" (elevation {elev_val:.0f} m above sea level)." if elev_val is not None else ".")
+                    + " Please choose an ocean location."
+                ),
             )
     except HTTPException:
         raise

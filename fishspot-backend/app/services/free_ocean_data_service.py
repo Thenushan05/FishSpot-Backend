@@ -50,7 +50,7 @@ Source map:
     3. FALLBACK — TEOS-10 gsw from locally-fetched SSS + SST (no HTTP)
 
   Depth (metres):
-    Source: GEBCO 2025 sub-ice NetCDF  (local file)
+    Source: OpenTopoData GEBCO (online)
 """
 
 from __future__ import annotations
@@ -106,11 +106,9 @@ _OCEANWATCH  = "https://oceanwatch.pifsc.noaa.gov/erddap/griddap"
 _PFEG        = "https://coastwatch.pfeg.noaa.gov/erddap/griddap"
 
 # ---------------------------------------------------------------------------
-# GEBCO 2025 bathymetry file  (depth source)
+# Depth source
 # ---------------------------------------------------------------------------
-_GEBCO_PATH = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "data", "depth", "GEBCO_2025_sub_ice.nc")
-)
+# NOTE: Depth is fetched online via OpenTopoData GEBCO through app.services.depth_service.
 
 # ---------------------------------------------------------------------------
 # Dataset catalogue — each entry: (dataset_id, erddap_base, variable, has_alt_dim)
@@ -946,49 +944,54 @@ def _fetch_sss(centre_lat: float, centre_lon: float) -> Tuple[Optional[float], s
 
 
 # ---------------------------------------------------------------------------
-# DEPTH: from GEBCO 2025 sub-ice NetCDF file
+# DEPTH: online (OpenTopoData GEBCO)
 # ---------------------------------------------------------------------------
 
 def _fetch_depth_gebco(lat: float, lon: float) -> Tuple[float, str]:
+    """Fetch ocean depth (positive metres) online via OpenTopoData GEBCO.
+
+    Returns:
+      - depth_m: positive metres in ocean, 0.0 on land/coastline
+      - source note
     """
-    Read ocean depth (positive metres) from GEBCO_2025_sub_ice.nc.
-    GEBCO stores elevation; depth = -elevation for ocean cells.
-    """
-    print("   🏔️  [DEPTH] Reading from GEBCO 2025 NetCDF...")
+    print("   🌊 [DEPTH] Fetching depth via OpenTopoData GEBCO...")
     try:
-        import xarray as xr  # type: ignore
-        ds = xr.open_dataset(_GEBCO_PATH)
+        from app.services import depth_service as _depth_svc
 
-        # Detect coordinate names  (GEBCO uses 'lat'/'lon')
-        lat_dim = "lat" if "lat" in ds.coords else "latitude"
-        lon_dim = "lon" if "lon" in ds.coords else "longitude"
+        r = _depth_svc.get_depth(lat, lon)
+        depth = r.get("value")
+        elev = r.get("elevation")
 
-        # Detect elevation variable name
-        elev_var = None
-        for v in ds.data_vars:
-            vl = v.lower()
-            if "elev" in vl or "depth" in vl or vl == "z" or vl == "Band1":
-                elev_var = v
-                break
-        if elev_var is None:
-            elev_var = list(ds.data_vars.keys())[0]
+        if depth is None:
+            note = "no data"
+            print(f"   ⚠️  [DEPTH] {note}  [OpenTopoData GEBCO]")
+            return 0.0, f"OpenTopoData GEBCO | {note}"
 
-        elev = float(
-            ds[elev_var].sel({lat_dim: lat, lon_dim: lon}, method="nearest").values
-        )
-        ds.close()
+        try:
+            depth_f = float(depth)
+        except Exception:
+            note = "unparseable"
+            print(f"   ⚠️  [DEPTH] {note}  [OpenTopoData GEBCO]")
+            return 0.0, f"OpenTopoData GEBCO | {note}"
 
-        depth = -elev  # negative elevation → positive depth for ocean
-        if elev >= 0:
-            note = f"land (+{elev:.1f} m above sea level)"
-            depth = 0.0
+        if depth_f == 0.0:
+            elev_f = None
+            try:
+                elev_f = float(elev) if elev is not None else None
+            except Exception:
+                elev_f = None
+            if elev_f is None:
+                note = "land"
+            else:
+                note = f"land (+{elev_f:.1f} m above sea level)"
         else:
-            note = f"{depth:.1f} m deep"
-        print(f"   ✅ [DEPTH] {note}  [GEBCO 2025]")
-        return depth, f"GEBCO 2025 | {note}"
+            note = f"{depth_f:.1f} m deep"
+
+        print(f"   ✅ [DEPTH] {note}  [OpenTopoData GEBCO]")
+        return depth_f, f"OpenTopoData GEBCO | {note}"
     except Exception as e:
-        print(f"   ⚠️  [DEPTH] GEBCO read failed: {e}")
-        return 0.0, f"GEBCO failed: {str(e)[:60]}"
+        print(f"   ⚠️  [DEPTH] Online depth fetch failed: {e}")
+        return 0.0, f"OpenTopoData GEBCO failed: {str(e)[:60]}"
 
 
 # ---------------------------------------------------------------------------
@@ -1599,7 +1602,7 @@ class FreeOceanDataService:
       SSD   : 1) Copernicus MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013 sos → TEOS-10  ← PRIMARY
               2) Copernicus Marine NRT cmems_mod_glo_phy_anfc sos → TEOS-10 density
               3) TEOS-10 gsw from locally-fetched SSS + SST (no HTTP)
-      Depth : GEBCO 2025 sub-ice NetCDF  (local file, per-point)
+      Depth : OpenTopoData GEBCO (online)
     """
 
     def get_ocean_vars(
